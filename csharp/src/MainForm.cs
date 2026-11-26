@@ -42,7 +42,7 @@ namespace ClubLogListener
         public string Name;
         public CheckBox Enabled;
         public ComboBox Ip;
-        public TextBox Port, Mcast;
+        public TextBox Port, Mcast, Forward;
         public Label Status;
     }
 
@@ -57,6 +57,7 @@ namespace ClubLogListener
             {"warn", ColorTranslator.FromHtml("#e08600")}, {"err", ColorTranslator.FromHtml("#c62828")} };
 
         readonly ConcurrentQueue<UiEvent> events = new ConcurrentQueue<UiEvent>();
+        readonly ToolTip tips = new ToolTip();
         internal readonly Engine engine;
         readonly Settings cfg;
         readonly string savedApi;  // con la chiave integrata, la chiave salvata resta com'è
@@ -171,12 +172,13 @@ namespace ClubLogListener
                 r.Ip.TextChanged += changed;
                 r.Port.TextChanged += changed;
                 r.Mcast.TextChanged += changed;
+                r.Forward.TextChanged += changed;
             }
 
             // --- Tray bar ---
             tray = new NotifyIcon();
             tray.Icon = trayIcons["info"];
-            tray.Text = App.Name;
+            tray.Text = App.Name + " " + App.Version;
             var menu = new ContextMenuStrip();
             var show = (ToolStripMenuItem)menu.Items.Add("Mostra finestra", null, (s, e) => ShowWindow());
             show.Font = new Font(menu.Font, FontStyle.Bold);
@@ -435,11 +437,11 @@ namespace ClubLogListener
             var t = new TableLayoutPanel();
             t.AutoSize = true;
             t.AutoSizeMode = AutoSizeMode.GrowAndShrink;
-            t.ColumnCount = 6;
-            for (int i = 0; i < 5; i++)
+            t.ColumnCount = 7;
+            for (int i = 0; i < 6; i++)
                 t.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             t.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            string[] titles = { "Attivo", "Programma", "Interfaccia (IP)", "Porta", "Multicast (opz.)", "Stato" };
+            string[] titles = { "Attivo", "Programma", "Interfaccia (IP)", "Porta", "Multicast (opz.)", "Inoltra a (opz.)", "Stato" };
             var bold = new Font("Segoe UI", 9F, FontStyle.Bold);
             for (int c = 0; c < titles.Length; c++)
             {
@@ -466,6 +468,9 @@ namespace ClubLogListener
                 r.Ip.Width = Ui.S(118);
                 r.Port = Box(lc.Port, 48);
                 r.Mcast = Box(lc.Mcast, 100);
+                r.Forward = Box(lc.Forward, 130);
+                tips.SetToolTip(r.Forward, "Ripete ogni pacchetto ricevuto su questa porta verso un altro programma " +
+                    "(host:porta, es. 127.0.0.1:2333).\nLe risposte del programma tornano al mittente originale.");
                 r.Status = new Label();
                 r.Status.Text = "Fermo";
                 r.Status.ForeColor = Colors["info"];
@@ -479,7 +484,8 @@ namespace ClubLogListener
                 t.Controls.Add(r.Ip, 2, i + 1);
                 t.Controls.Add(r.Port, 3, i + 1);
                 t.Controls.Add(r.Mcast, 4, i + 1);
-                t.Controls.Add(r.Status, 5, i + 1);
+                t.Controls.Add(r.Forward, 5, i + 1);
+                t.Controls.Add(r.Status, 6, i + 1);
                 rows.Add(r);
             }
             return t;
@@ -615,7 +621,8 @@ namespace ClubLogListener
             c.Interval = (int)eInterval.Value;
             c.Batch = (int)eBatch.Value;
             c.Listeners = rows.Select(r => new ListenerSettings(r.Name, r.Enabled.Checked, r.Ip.Text.Trim(),
-                                                                r.Port.Text.Trim(), r.Mcast.Text.Trim())).ToList();
+                                                                r.Port.Text.Trim(), r.Mcast.Text.Trim()) {
+                Forward = r.Forward.Text.Trim() }).ToList();
             return c;
         }
 
@@ -636,6 +643,26 @@ namespace ClubLogListener
                 octets[i] = (byte)n;
             }
             return true;
+        }
+
+        // "host:porta" per l'inoltro: host è un IPv4 o un nome (es. localhost)
+        static bool ParseForward(string s, out string host, out int port)
+        {
+            host = "";
+            port = 0;
+            int colon = s.LastIndexOf(':');
+            if (colon <= 0)
+                return false;
+            host = s.Substring(0, colon).Trim();
+            if (!int.TryParse(s.Substring(colon + 1).Trim(), out port) || port < 1 || port > 65535)
+                return false;
+            return host.Length > 0 && host.All(ch => char.IsLetterOrDigit(ch) || ch == '.' || ch == '-');
+        }
+
+        static bool IsLocalHost(string host)
+        {
+            return host.Equals("localhost", StringComparison.OrdinalIgnoreCase) || host.StartsWith("127.") ||
+                   host == "0.0.0.0" || LocalIpv4Addresses().Contains(host);
         }
 
         List<string> Validate(Settings c, out List<KeyValuePair<int, ListenerConfig>> active)
@@ -679,6 +706,13 @@ namespace ClubLogListener
                     errs.Add(l.Name + ": indirizzo multicast non valido (224.0.0.0-239.255.255.255).");
                     continue;
                 }
+                string fwdHost = "";
+                int fwdPort = 0;
+                if (l.Forward.Length > 0 && !ParseForward(l.Forward, out fwdHost, out fwdPort))
+                {
+                    errs.Add(l.Name + ": inoltro non valido, scrivi host:porta (es. 127.0.0.1:2333).");
+                    continue;
+                }
                 if (!l.Enabled)
                     continue;
                 foreach (var o in used)
@@ -689,9 +723,18 @@ namespace ClubLogListener
                 lc.Ip = l.Ip;
                 lc.Port = port;
                 lc.Mcast = l.Mcast;
+                lc.ForwardHost = fwdHost;
+                lc.ForwardPort = fwdPort;
                 used.Add(lc);
                 active.Add(new KeyValuePair<int, ListenerConfig>(i, lc));
             }
+            // Un inoltro verso una porta su cui ascolta questo programma rimanderebbe indietro i pacchetti
+            foreach (var a in used)
+                if (a.ForwardHost.Length > 0 && IsLocalHost(a.ForwardHost))
+                    foreach (var o in used)
+                        if (o.Port == a.ForwardPort)
+                            errs.Add(string.Format("{0}: l'inoltro va alla porta {1}, su cui ascolta già {2}.",
+                                                   a.Name, a.ForwardPort, o.Name));
             if (active.Count == 0 && errs.Count == 0)
                 errs.Add("Attiva almeno una porta.");
             return errs;
@@ -708,6 +751,7 @@ namespace ClubLogListener
                 r.Ip.Enabled = !running;
                 r.Port.Enabled = !running;
                 r.Mcast.Enabled = !running;
+                r.Forward.Enabled = !running;
             }
             bStart.Enabled = !running;
             bStop.Enabled = running;
@@ -938,13 +982,31 @@ namespace ClubLogListener
                 tray.Icon = trayIcons[level];
                 trayLevel = level;
             }
-            // NotifyIcon accetta al massimo 63 caratteri
-            string title = Util.Slice(string.Format("Club Log {0} - {1}\nRicevuti {2}, inviati {3}, in coda {4}",
-                eCall.Text.Trim().ToUpperInvariant(), mode, s.Received, s.Sent, pending), 0, 63);
+            string title = string.Format("{0} {1}\n{2} - {3}\nRicevuti {4}, inviati {5}, in coda {6}", App.Name,
+                App.Version, eCall.Text.Trim().ToUpperInvariant(), mode, s.Received, s.Sent, pending);
             if (trayTitle != title)
             {
-                tray.Text = title;
+                SetTrayText(title);
                 trayTitle = title;
+            }
+        }
+
+        // NotifyIcon.Text di .NET Framework accetta al massimo 63 caratteri, Windows ne mostra 127:
+        // si imposta il campo interno e si aggiorna l'icona; se non riesce si taglia a 63
+        void SetTrayText(string text)
+        {
+            text = Util.Slice(text, 0, 127);
+            try
+            {
+                const BindingFlags hidden = BindingFlags.NonPublic | BindingFlags.Instance;
+                Type t = typeof(NotifyIcon);
+                t.GetField("text", hidden).SetValue(tray, text);
+                if ((bool)t.GetField("added", hidden).GetValue(tray))
+                    t.GetMethod("UpdateIcon", hidden).Invoke(tray, new object[] { true });
+            }
+            catch (Exception)
+            {
+                tray.Text = Util.Slice(text, 0, 63);
             }
         }
 

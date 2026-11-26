@@ -13,6 +13,7 @@ namespace ClubLogListener
     sealed class ListenerSettings
     {
         public string Name, Ip, Port, Mcast;
+        public string Forward = "";  // facoltativo, "host:porta": dove ripetere ogni pacchetto ricevuto
         public bool Enabled;
 
         public ListenerSettings(string name, bool enabled, string ip, string port, string mcast)
@@ -72,6 +73,7 @@ namespace ClubLogListener
                     lst.Ip = Json.GetString(d, "ip", lst.Ip);
                     lst.Port = Json.GetString(d, "port", lst.Port);
                     lst.Mcast = Json.GetString(d, "mcast", lst.Mcast);
+                    lst.Forward = Json.GetString(d, "forward", lst.Forward);
                 }
             }
             return cfg;
@@ -84,7 +86,8 @@ namespace ClubLogListener
                 int port;
                 object p = int.TryParse(l.Port, out port) ? (object)port : l.Port;
                 return (object)new Dictionary<string, object> {
-                    {"name", l.Name}, {"enabled", l.Enabled}, {"ip", l.Ip}, {"port", p}, {"mcast", l.Mcast} };
+                    {"name", l.Name}, {"enabled", l.Enabled}, {"ip", l.Ip}, {"port", p}, {"mcast", l.Mcast},
+                    {"forward", l.Forward} };
             }).ToList();
             var outd = new Dictionary<string, object> {
                 {"callsign", Callsign}, {"email", Email}, {"password", Secrets.Protect(Password)},
@@ -97,7 +100,8 @@ namespace ClubLogListener
         public Settings Copy()
         {
             var c = (Settings)MemberwiseClone();
-            c.Listeners = Listeners.Select(l => new ListenerSettings(l.Name, l.Enabled, l.Ip, l.Port, l.Mcast)).ToList();
+            c.Listeners = Listeners.Select(l => new ListenerSettings(l.Name, l.Enabled, l.Ip, l.Port, l.Mcast) {
+                Forward = l.Forward }).ToList();
             return c;
         }
     }
@@ -452,10 +456,10 @@ namespace ClubLogListener
                     emit(UiEvent.Log("err", string.Format("[{0}] {1}", Manuale.Source, msg)));
                     return "errore";
                 }
-                string shortText = Util.Slice(text.Replace("\r", " ").Replace("\n", " "), 0, 160);
+                string shortText = Uploader.Short(text);
                 if (code != 200)
                 {
-                    msg = string.Format("Club Log non ha cancellato {0} (HTTP {1}: {2})", desc, code, shortText);
+                    msg = string.Format("Club Log non ha cancellato {0} ({1})", desc, Uploader.Describe(code, text));
                     emit(UiEvent.Log("err", string.Format("[{0}] {1}", Manuale.Source, msg)));
                     return "errore";
                 }
@@ -497,10 +501,10 @@ namespace ClubLogListener
                 msg = string.Format("Download non riuscito, rete non disponibile ({0})", e.Message);
                 return "errore";
             }
-            string shortText = Util.Slice(text.Replace("\r", " ").Replace("\n", " "), 0, 160);
+            string shortText = Uploader.Short(text);
             if (code != 200)
             {
-                msg = string.Format("Club Log non ha dato il log (HTTP {0}: {1})", code, shortText);
+                msg = string.Format("Club Log non ha dato il log ({0})", Uploader.Describe(code, text));
                 emit(UiEvent.Log("err", string.Format("[{0}] {1}", Manuale.Source, msg)));
                 return "errore";
             }

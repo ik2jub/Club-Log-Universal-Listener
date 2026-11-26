@@ -16,15 +16,15 @@ using System.Web.Script.Serialization;
 [assembly: AssemblyTitle("Club Log Universal Listener")]
 [assembly: AssemblyProduct("Club Log Universal Listener")]
 [assembly: AssemblyCopyright("Copyright (c) 2026 IK2JUB - MIT")]
-[assembly: AssemblyVersion("1.0.0.0")]
-[assembly: AssemblyFileVersion("1.0.0.0")]
+[assembly: AssemblyVersion("1.2.0.0")]
+[assembly: AssemblyFileVersion("1.2.0.0")]
 
 namespace ClubLogListener
 {
     static class App
     {
         public const string Name = "Club Log Universal Listener";
-        public const string Version = "1.0";
+        public const string Version = "1.2";
         public static string RealtimeUrl = "https://clublog.org/realtime.php";
         public static string PutlogsUrl = "https://clublog.org/putlogs.php";
         public static string DeleteUrl = "https://clublog.org/delete.php";

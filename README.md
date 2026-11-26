@@ -14,6 +14,10 @@ batch catch-up uploads (putlogs.php), ADIF import filtered by station callsign, 
   i pulsanti e l'area messaggi sempre visibili sotto. Le impostazioni si salvano da sole a ogni modifica.
 - **5 porte UDP**, una per programma. Per ognuna si sceglie l'interfaccia di rete (`0.0.0.0` = tutte,
   `127.0.0.1` o l'IP di una scheda), la porta e, se serve, un gruppo multicast (es. `224.0.0.1`).
+- **Inoltro facoltativo** (colonna "Inoltra a", `host:porta`, es. `127.0.0.1:2333`): ogni pacchetto
+  ricevuto su quella porta, riconosciuto o no, viene ripetuto tal quale verso un secondo programma
+  (JTAlert, GridTracker, un altro logger...). Le risposte del secondo programma (es. i comandi
+  *Reply*/*Highlight* per WSJT-X) tornano al programma che ha mandato i pacchetti.
 - **Riconoscimento automatico del formato** su ogni porta:
   - protocollo binario WSJT-X, messaggi *QSO Logged* (tipo 5) e *Logged ADIF* (tipo 12): WSJT-X, JTDX, MSHV;
   - XML in formato N1MM `<contactinfo>` / `<contactreplace>`: QARTest e DXLog;
@@ -170,8 +174,8 @@ Porte proposte di default (modificabili dalla GUI). Ogni programma deve inviare 
 Note:
 - In WSJT-X/JTDX/MSHV il QSO viene inviato quando si conferma la finestra **Log QSO**.
 - Se un altro programma usa già la stessa porta (es. il Club Log Gateway ufficiale sulla 12060, o
-  JTAlert/GridTracker sulla 2237), la riga della porta mostra l'errore "porta occupata": cambia porta o
-  usa un indirizzo multicast.
+  JTAlert/GridTracker sulla 2237), la riga della porta mostra l'errore "porta occupata": cambia porta,
+  usa un indirizzo multicast oppure sposta l'altro programma su una porta libera e usa l'inoltro.
 - Le cancellazioni di QSO inviate da DXLog/QARTest vengono segnalate nel log ma vanno fatte a mano su
   Club Log.
 
@@ -188,6 +192,23 @@ python simula_pacchetti.py --host 192.168.1.10   listener su un altro PC
 
 I QSO di prova finiscono anche in `qso_ricevuti.adi`: cancellalo dopo le prove, anche perché i QSO presenti
 in quel file risultano già ricevuti e non vengono recuperati dai log dei programmi.
+
+`simula_ft8.py` simula invece in **audio** tre QSO FT8 completi, per provare MSHV (o WSJT-X/JTDX) dalla
+decodifica fino alla registrazione e all'invio al listener, senza radio. I segnali sono generati con
+`ft8sim` di WSJT-X (serve WSJT-X installato in `C:\WSJT\wsjtx`) e suonati su VB-Audio Virtual Cable,
+sincronizzati con l'ora UTC. Servono i pacchetti Python `numpy` e `sounddevice`.
+
+In MSHV: ingresso audio "CABLE Output", uscita audio su un altro dispositivo, nominativo uguale a
+`--mycall`, trasmissione nel periodo pari, sequenza automatica attiva. Poi:
+
+```
+python simula_ft8.py --verifica      controlla con jt9 che tutti i messaggi si decodifichino
+python simula_ft8.py                 sequenza automatica: CQ, poi 3 stazioni una dopo l'altra
+python simula_ft8.py --manuale       ogni stazione ripete il messaggio finché non premi Invio
+```
+
+Fai partire il CQ in MSHV e premi Invio mentre lo trasmette: la prima stazione risponde nel periodo
+successivo. A ogni nuova chiamata fai doppio clic su di essa in MSHV.
 
 ## File creati dal programma
 

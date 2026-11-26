@@ -382,9 +382,31 @@ namespace ClubLogListener
             }
         }
 
-        static string Short(string text)
+        // Risposta breve per i messaggi; da una pagina HTML si tiene solo il testo
+        public static string Short(string text)
         {
-            return Util.Slice(text.Replace("\r", " ").Replace("\n", " "), 0, 160);
+            if (text.IndexOf("<html", StringComparison.OrdinalIgnoreCase) >= 0)
+                text = Regex.Replace(Regex.Replace(text, "<title>.*?</title>", " ",
+                    RegexOptions.IgnoreCase | RegexOptions.Singleline), "<[^>]*>", " ");
+            return Util.Slice(Regex.Replace(text, @"\s+", " ").Trim(), 0, 160);
+        }
+
+        // Un 403 con la pagina HTML del server web (nginx) arriva prima del controllo delle credenziali:
+        // Club Log ha bloccato le richieste da questo indirizzo IP. Con credenziali sbagliate risponde
+        // invece con un testo suo (es. "Login rejected").
+        public static bool IsServerBlock(int code, string text)
+        {
+            return code == 403 && text.IndexOf("<html", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        public const string ServerBlockMsg = "il server di Club Log blocca le richieste da questo indirizzo IP " +
+            "(HTTP 403 del server web: non è un errore delle credenziali). Di solito il blocco è temporaneo: " +
+            "aspetta qualche ora senza riprovare; se continua scrivi all'helpdesk di Club Log";
+
+        // "HTTP 400: ..." oppure la spiegazione del blocco dell'IP
+        public static string Describe(int code, string text)
+        {
+            return IsServerBlock(code, text) ? ServerBlockMsg : string.Format("HTTP {0}: {1}", code, Short(text));
         }
 
         void Run()
@@ -504,7 +526,7 @@ namespace ClubLogListener
                 NextTry = Util.Now() + interval;
             }
             else
-                Pause(string.Format("Club Log ha rifiutato il log importato {0} (HTTP {1}: {2})", name, code, shortText));
+                Pause(string.Format("Club Log ha rifiutato il log importato {0} ({1})", name, Describe(code, text)));
         }
 
         void SendBatch(QueueItem first)
@@ -541,7 +563,7 @@ namespace ClubLogListener
                 NextTry = Util.Now() + interval;
             }
             else
-                Pause(string.Format("Club Log ha rifiutato l'invio a blocchi (HTTP {0}: {1})", code, shortText));
+                Pause(string.Format("Club Log ha rifiutato l'invio a blocchi ({0})", Describe(code, text)));
         }
 
         void SendOne(QueueItem item)
@@ -576,6 +598,8 @@ namespace ClubLogListener
                 Drop(new[] { item });
                 NextTry = Util.Now() + interval;
             }
+            else if (IsServerBlock(code, text))
+                Pause("Invio non riuscito: " + ServerBlockMsg);
             else if (code == 403 || text.StartsWith("Login rejected", StringComparison.Ordinal))
                 Pause(string.Format("Club Log ha rifiutato le credenziali (HTTP {0}: {1})", code, shortText));
             else if (code == 400)

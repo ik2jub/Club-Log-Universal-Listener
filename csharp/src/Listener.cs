@@ -28,6 +28,8 @@ namespace ClubLogListener
     {
         public string Name, Ip, Mcast;
         public int Port;
+        public string ForwardHost = "";  // vuoto = nessun inoltro
+        public int ForwardPort;
     }
 
     delegate void QsoHandler(Dictionary<string, string> rec, string program, string proto, string sender);
@@ -48,6 +50,11 @@ namespace ClubLogListener
         readonly Action<string> onAlive;
         readonly Thread thread;
         volatile bool stopping;
+        // Inoltro: socket verso il secondo programma e ultimo mittente, a cui tornano le sue risposte
+        Socket fwd;
+        IPEndPoint fwdEp;
+        volatile IPEndPoint lastSender;
+        bool fwdFailing;
         // QSO Logged in attesa del Logged ADIF dello stesso QSO
         List<Held> held = new List<Held>();
 
@@ -108,6 +115,8 @@ namespace ClubLogListener
             string where = ip + ":" + port + (mcast.Length > 0 ? " + multicast " + mcast : "");
             Status("In ascolto su " + where + " - nessun pacchetto", "ok");
             Log("info", "in ascolto su " + where);
+            if (cfg.ForwardHost.Length > 0)
+                StartForward(sock);
             onAlive(cfg.Name);
             double aliveAt = Util.Now();
 
@@ -141,6 +150,8 @@ namespace ClubLogListener
                 var data = new byte[n];
                 Array.Copy(buf, data, n);
                 var addr = (IPEndPoint)remote;
+                if (fwd != null)
+                    Forward(data, addr);
                 string sender = addr.Address.ToString();
                 string stamp = DateTime.Now.ToString("HH:mm:ss");
                 Packet p;
@@ -185,12 +196,114 @@ namespace ClubLogListener
             onAlive(cfg.Name);
             try
             {
+                if (fwd != null)
+                    fwd.Close();
                 sock.Close();
             }
             catch (Exception)
             {
             }
             Status("Fermo", "info");
+        }
+
+        // Su Windows un "porta non raggiungibile" (programma di destinazione chiuso) farebbe fallire la
+        // ricezione successiva sullo stesso socket: questa opzione lo ignora
+        static void IgnoreConnReset(Socket s)
+        {
+            const int SIO_UDP_CONNRESET = -1744830452;
+            try
+            {
+                s.IOControl(SIO_UDP_CONNRESET, new byte[] { 0, 0, 0, 0 }, null);
+            }
+            catch (Exception)
+            {
+            }
+        }
+
+        void StartForward(Socket sock)
+        {
+            string target = cfg.ForwardHost + ":" + cfg.ForwardPort;
+            try
+            {
+                IPAddress addr;
+                if (!IPAddress.TryParse(cfg.ForwardHost, out addr))
+                    addr = Array.Find(Dns.GetHostAddresses(cfg.ForwardHost), a => a.AddressFamily == AddressFamily.InterNetwork);
+                if (addr == null)
+                    throw new Exception("nessun indirizzo IPv4 per " + cfg.ForwardHost);
+                fwdEp = new IPEndPoint(addr, cfg.ForwardPort);
+                fwd = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+                fwd.Bind(new IPEndPoint(IPAddress.Any, 0));
+                fwd.ReceiveTimeout = 500;
+                IgnoreConnReset(fwd);
+                IgnoreConnReset(sock);
+            }
+            catch (Exception e)
+            {
+                fwd = null;
+                Log("err", "inoltro a " + target + " non attivo: " + e.Message);
+                return;
+            }
+            Log("info", "inoltro di tutti i pacchetti a " + target);
+            var t = new Thread(() => RelayReplies(sock));
+            t.IsBackground = true;
+            t.Name = "Inoltro " + cfg.Name;
+            t.Start();
+        }
+
+        void Forward(byte[] data, IPEndPoint from)
+        {
+            lastSender = from;
+            try
+            {
+                fwd.SendTo(data, fwdEp);
+                if (fwdFailing)
+                    Log("info", "inoltro a " + fwdEp + " ripreso");
+                fwdFailing = false;
+            }
+            catch (Exception e)
+            {
+                if (!fwdFailing)  // una sola segnalazione finché il problema resta
+                    Log("warn", "inoltro a " + fwdEp + " non riuscito: " + e.Message);
+                fwdFailing = true;
+            }
+        }
+
+        // Le risposte del secondo programma (es. comandi Reply/Highlight per WSJT-X) tornano al
+        // programma che ha mandato l'ultimo pacchetto, dalla porta su cui questo lo aveva inviato
+        void RelayReplies(Socket sock)
+        {
+            var buf = new byte[65535];
+            while (!stopping)
+            {
+                EndPoint remote = new IPEndPoint(IPAddress.Any, 0);
+                int n;
+                try
+                {
+                    n = fwd.ReceiveFrom(buf, ref remote);
+                }
+                catch (SocketException)
+                {
+                    continue;
+                }
+                catch (ObjectDisposedException)
+                {
+                    break;
+                }
+                IPEndPoint dest = lastSender;
+                if (dest == null)
+                    continue;
+                try
+                {
+                    sock.SendTo(buf, n, SocketFlags.None, dest);
+                }
+                catch (ObjectDisposedException)
+                {
+                    break;
+                }
+                catch (Exception)
+                {
+                }
+            }
         }
 
         void ReleaseHeld(bool force)
