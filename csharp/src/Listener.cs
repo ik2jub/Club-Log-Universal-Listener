@@ -122,14 +122,20 @@ namespace ClubLogListener
         // rinnovato: se ne apre uno nuovo, legato alla stessa porta (ReuseAddress) e iscritto al gruppo,
         // e il vecchio resta aperto ancora McastOverlapS secondi. In quel periodo arrivano due copie di
         // ogni pacchetto e la seconda viene scartata, quindi il rinnovo non perde niente.
-        // Quando: ogni McastRefreshS secondi (copre anche DXLog/QARTest, che non mandano heartbeat), e ogni
-        // McastRetryS secondi dopo il Close del programma o, per i programmi con heartbeat (WSJT-X, JTDX,
-        // MSHV), dopo McastSilenceS secondi senza pacchetti, finché la ricezione non riprende. Alla ripresa
-        // i QSO del periodo di silenzio vengono cercati nel log del programma.
+        // Quando, se il programma è su questo PC (se ne guardano i processi):
+        //   - appena parte un suo nuovo processo: dopo McastStartTries secondi, finché non arriva un pacchetto
+        //   - con heartbeat (WSJT-X, JTDX, MSHV), in esecuzione ma muto da McastSilenceS: ogni McastRetryS
+        //   - senza heartbeat (DXLog, QARTest), in esecuzione: ogni McastRefreshS, l'unico modo di
+        //     accorgersi di un blocco nato in un altro momento
+        //   - programma chiuso o heartbeat regolari: mai
+        // Se il programma è su un altro PC, o non è riconosciuto: con heartbeat ogni McastRetryS dopo il
+        // Close o McastSilenceS di silenzio; senza heartbeat ogni McastRefreshS.
+        // Alla ripresa dopo un'interruzione i QSO del periodo vengono cercati nel log del programma.
         volatile Socket sock;      // socket attuale (anche per le risposte dell'inoltro)
         Socket oldSock;            // socket precedente, chiuso a oldCloseAt
         double oldCloseAt;
         bool refreshFailing;
+        internal static int RefreshCount;  // rinnovi riusciti, di tutte le righe (per i test)
 
         sealed class Recent
         {
@@ -153,6 +159,7 @@ namespace ClubLogListener
                 refreshFailing = true;
                 return;
             }
+            Interlocked.Increment(ref RefreshCount);
             if (refreshFailing)
                 Log("info", "rinnovo del socket multicast di nuovo riuscito");
             refreshFailing = false;
@@ -203,9 +210,83 @@ namespace ClubLogListener
         }
 
         // Stato del ciclo di ricezione
-        double aliveAt, lastPacket, lastRefresh;
-        bool silent;     // multicast: in attesa che i pacchetti tornino
+        double aliveAt, lastPacket, lastRefresh, procAt;
+        bool silent;     // ricezione interrotta (programma chiuso o muto): alla ripresa si guarda nel log
+        bool retrying;   // rinnovo ogni McastRetryS finché non arriva un pacchetto
         bool beats;      // il programma manda l'heartbeat: il silenzio vuol dire che qualcosa non va
+        Func<string, bool> procMatch;      // riconosce i processi del programma; null = non riconosciuto
+        HashSet<int> pids = new HashSet<int>();
+        bool remote;                        // pacchetti da un altro PC: i processi di questo PC non contano
+        readonly List<double> startTries = new List<double>();  // rinnovi previsti dopo l'avvio del programma
+
+        bool Local { get { return procMatch != null && !remote; } }
+
+        void CheckProcesses(double now)
+        {
+            var current = Processi.Pids(procMatch);
+            bool started = current.Any(id => !pids.Contains(id));
+            bool closed = pids.Count > 0 && current.Count == 0;
+            pids = current;
+            if (!Local)
+                return;
+            if (started)
+            {
+                // Nuovo processo: è il momento in cui il socket può smettere di ricevere
+                startTries.Clear();
+                foreach (int s in App.McastStartTries)
+                    startTries.Add(now + s);
+                retrying = false;
+                silent = true;
+                Log("info", string.Format("{0} avviato: rinnovo il socket multicast nei prossimi {1} s finché non arrivano pacchetti",
+                                          cfg.Name, App.McastStartTries[App.McastStartTries.Length - 1]));
+            }
+            else if (closed)
+            {
+                if (!silent || retrying || startTries.Count > 0)  // dopo il Close il messaggio è già stato scritto
+                    Log("info", cfg.Name + " chiuso: il socket multicast verrà rinnovato al suo riavvio");
+                startTries.Clear();
+                retrying = false;
+                silent = true;
+            }
+        }
+
+        void CheckMulticast(double now)
+        {
+            if (oldSock != null && now >= oldCloseAt)
+                CloseOld();
+            if (procMatch != null && now - procAt >= 2)
+            {
+                procAt = now;
+                CheckProcesses(now);
+            }
+            bool running = !Local || pids.Count > 0;  // su un altro PC si suppone in esecuzione
+            if (Local && !running)
+                retrying = false;
+            if (beats && running && !retrying && startTries.Count == 0 && now - lastPacket >= App.McastSilenceS)
+            {
+                retrying = true;
+                silent = true;
+                lastRefresh = 0;  // rinnovo subito
+                Log("info", string.Format("nessun pacchetto da {0} s{1}: rinnovo il socket multicast ogni {2} s " +
+                    "finché la ricezione non riprende", App.McastSilenceS, Local ? " con " + cfg.Name + " in esecuzione" : "",
+                    App.McastRetryS));
+            }
+            bool refresh = false;
+            if (startTries.Count > 0 && now >= startTries[0])
+            {
+                startTries.RemoveAt(0);
+                refresh = true;
+            }
+            if (retrying && now - lastRefresh >= App.McastRetryS)
+                refresh = true;
+            if (!beats && running && now - lastRefresh >= App.McastRefreshS)
+                refresh = true;
+            if (refresh)
+            {
+                RefreshSocket();
+                lastRefresh = now;
+            }
+        }
 
         void Run()
         {
@@ -230,6 +311,13 @@ namespace ClubLogListener
             onAlive(cfg.Name);
             aliveAt = lastPacket = lastRefresh = Util.Now();  // lastPacket all'inizio: avvio dell'ascolto
             beats = LogProgrammi.Programs.Contains(cfg.Name);
+            if (mcast.Length > 0)
+            {
+                procMatch = Processi.Matcher(cfg.Name);
+                if (procMatch != null)
+                    pids = Processi.Pids(procMatch);  // già in esecuzione: il socket è appena stato aperto
+                procAt = Util.Now();
+            }
 
             var buf = new byte[65535];
             while (!stopping)
@@ -245,22 +333,7 @@ namespace ClubLogListener
                     aliveAt = now;
                 }
                 if (mcast.Length > 0)
-                {
-                    if (!silent && beats && now - lastPacket >= App.McastSilenceS)
-                    {
-                        silent = true;
-                        Log("info", string.Format("nessun pacchetto da {0} s: rinnovo il socket multicast ogni {1} s " +
-                                                  "finché la ricezione non riprende", App.McastSilenceS, App.McastRetryS));
-                        lastRefresh = 0;  // rinnovo subito
-                    }
-                    if (oldSock != null && now >= oldCloseAt)
-                        CloseOld();
-                    if (now - lastRefresh >= (silent ? App.McastRetryS : App.McastRefreshS))
-                    {
-                        RefreshSocket();
-                        lastRefresh = now;
-                    }
-                }
+                    CheckMulticast(now);
 
                 var ready = new List<Socket> { sock };
                 if (oldSock != null)
@@ -333,7 +406,15 @@ namespace ClubLogListener
                 lastRefresh = Util.Now();  // il socket attuale funziona: prossimo rinnovo tra McastRefreshS
             }
             silent = false;
+            retrying = false;
+            startTries.Clear();  // il socket riceve: i rinnovi dopo l'avvio non servono più
             lastPacket = Util.Now();
+            if (procMatch != null && !remote && !Processi.IsLocal(addr.Address))
+            {
+                remote = true;
+                Log("info", string.Format("pacchetti da un altro PC ({0}): i rinnovi del socket multicast non dipendono " +
+                                          "più dai processi di questo PC", addr.Address));
+            }
             if (fwd != null)
                 Forward(data, addr);
             string sender = addr.Address.ToString();
@@ -357,12 +438,19 @@ namespace ClubLogListener
                 Log("warn", "cancellazione QSO ricevuta: va eliminato a mano su Club Log");
             if (cfg.Mcast.Length > 0 && p.Proto == "WSJT-X" && p.Msg == "Close")
             {
-                // Il programma si chiude: se viene riaperto subito il socket potrebbe non ricevere più,
-                // quindi lo si rinnova ogni McastRetryS secondi finché il programma non torna a trasmettere
-                Log("info", string.Format("il programma si è chiuso: rinnovo il socket multicast ogni {0} s " +
-                                          "finché non torna a trasmettere", App.McastRetryS));
+                // Il programma si chiude: se viene riaperto subito il socket potrebbe non ricevere più.
+                // Su questo PC si aspetta il nuovo processo; altrimenti si rinnova ogni McastRetryS secondi
+                // finché il programma non torna a trasmettere
                 silent = true;
-                lastRefresh = 0;
+                if (Local)
+                    Log("info", "il programma si è chiuso: il socket multicast verrà rinnovato al suo riavvio");
+                else
+                {
+                    Log("info", string.Format("il programma si è chiuso: rinnovo il socket multicast ogni {0} s " +
+                                              "finché non torna a trasmettere", App.McastRetryS));
+                    retrying = true;
+                    lastRefresh = 0;
+                }
             }
             string proto = p.Proto + " " + p.Msg;
             foreach (var rec in p.Records)

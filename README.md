@@ -178,11 +178,15 @@ Note:
   usa un indirizzo multicast oppure sposta l'altro programma su una porta libera e usa l'inoltro.
 - Con il multicast, se il programma viene chiuso e riaperto mentre il listener è attivo, Windows può
   smettere di consegnare i pacchetti del gruppo (succede con MSHV). Per questo il listener rinnova da
-  solo il socket ogni 60 secondi: apre un socket nuovo iscritto al gruppo prima di chiudere il vecchio,
-  così non si perde nessun pacchetto (le copie doppie vengono scartate). Con WSJT-X, JTDX e MSHV, che
-  mandano l'heartbeat, quando il programma si chiude o dopo 30 secondi senza pacchetti il rinnovo passa
-  a ogni 5 secondi finché la ricezione non riprende; alla ripresa il listener cerca nel log del
-  programma (se è su questo PC) i QSO registrati nel frattempo e li invia, scartando quelli già ricevuti.
+  solo il socket: apre un socket nuovo iscritto al gruppo prima di chiudere il vecchio, così non si
+  perde nessun pacchetto (le copie doppie vengono scartate). Se il programma è su questo PC il listener
+  ne guarda il processo (`wsjtx`, `jtdx`, `MSHV_WIN64`, `DXLog.net`, `QARTest`, in qualunque cartella):
+  rinnova il socket 2, 5, 10, 20 e 30 secondi dopo l'avvio del programma, fermandosi al primo pacchetto
+  ricevuto; poi, con WSJT-X, JTDX e MSHV, solo se mancano gli heartbeat per 30 secondi (ogni 5 secondi
+  finché la ricezione non riprende), con DXLog e QARTest, che non mandano heartbeat, ogni 60 secondi.
+  A programma chiuso non fa niente. Se i pacchetti arrivano da un altro PC si basa solo su heartbeat e
+  messaggio di chiusura. Alla ripresa dopo un'interruzione cerca nel log del programma (WSJT-X, JTDX,
+  MSHV su questo PC) i QSO registrati nel frattempo e li invia, scartando quelli già ricevuti.
 - Le cancellazioni di QSO inviate da DXLog/QARTest vengono segnalate nel log ma vanno fatte a mano su
   Club Log.
 
