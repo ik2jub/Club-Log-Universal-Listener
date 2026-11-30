@@ -16,15 +16,15 @@ using System.Web.Script.Serialization;
 [assembly: AssemblyTitle("Club Log Universal Listener")]
 [assembly: AssemblyProduct("Club Log Universal Listener")]
 [assembly: AssemblyCopyright("Copyright (c) 2026 IK2JUB - MIT")]
-[assembly: AssemblyVersion("1.2.0.0")]
-[assembly: AssemblyFileVersion("1.2.0.0")]
+[assembly: AssemblyVersion("1.2.1.0")]
+[assembly: AssemblyFileVersion("1.2.1.0")]
 
 namespace ClubLogListener
 {
     static class App
     {
         public const string Name = "Club Log Universal Listener";
-        public const string Version = "1.2";
+        public const string Version = "1.2.1";
         public static string RealtimeUrl = "https://clublog.org/realtime.php";
         public static string PutlogsUrl = "https://clublog.org/putlogs.php";
         public static string DeleteUrl = "https://clublog.org/delete.php";
@@ -37,7 +37,11 @@ namespace ClubLogListener
 
         public const int DedupWindowS = 30 * 60;
         public const int HoldQsoLoggedS = 3;  // attesa del Logged ADIF dopo un QSO Logged di WSJT-X/JTDX
-        public const int AliveEveryS = 60;    // ogni quanto si salva l'ultimo momento in ascolto (copre spegnimenti e crash)
+        public const int McastSilenceS = 30;  // multicast, programmi con heartbeat: tanto silenzio vuol dire ricezione bloccata
+        public const int McastRefreshS = 60;  // multicast: ogni quanto si rinnova il socket (anche per chi non manda heartbeat)
+        public const int McastRetryS = 5;     // ...dopo il Close del programma o un silenzio: rinnovo a questo intervallo finché non riprende
+        public const int McastOverlapS = 1;   // per quanto il socket vecchio resta aperto insieme al nuovo
+        public const int AliveEveryS = 60;   // ogni quanto si salva l'ultimo momento in ascolto (copre spegnimenti e crash)
         public const int GapMarginS = 300;    // margine prima dell'ultimo momento in ascolto: i doppioni vengono scartati
         // Club Log non pubblica limiti numerici: chiede un ritmo "normale" per realtime.php,
         // putlogs.php per gli arretrati e nessun invio a blocchi ripetuto e ravvicinato.

@@ -2,6 +2,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Net;
 using System.Net.Sockets;
 using System.Threading;
@@ -48,6 +49,8 @@ namespace ClubLogListener
         readonly QsoHandler onQso;
         readonly Action<UiEvent> emit;
         readonly Action<string> onAlive;
+        // Multicast: ricezione ripresa dopo un silenzio; il secondo valore è l'ultimo pacchetto prima del silenzio
+        readonly Action<string, double> onResume;
         readonly Thread thread;
         volatile bool stopping;
         // Inoltro: socket verso il secondo programma e ultimo mittente, a cui tornano le sue risposte
@@ -58,13 +61,15 @@ namespace ClubLogListener
         // QSO Logged in attesa del Logged ADIF dello stesso QSO
         List<Held> held = new List<Held>();
 
-        public Listener(int idx, ListenerConfig cfg, QsoHandler onQso, Action<UiEvent> emit, Action<string> onAlive)
+        public Listener(int idx, ListenerConfig cfg, QsoHandler onQso, Action<UiEvent> emit, Action<string> onAlive,
+                        Action<string, double> onResume = null)
         {
             this.idx = idx;
             this.cfg = cfg;
             this.onQso = onQso;
             this.emit = emit;
             this.onAlive = onAlive ?? (name => { });
+            this.onResume = onResume ?? ((name, since) => { });
             thread = new Thread(Run);
             thread.IsBackground = true;
             thread.Name = "Listener " + cfg.Name;
@@ -89,21 +94,126 @@ namespace ClubLogListener
             emit(UiEvent.Log(level, "[" + cfg.Name + "] " + text));
         }
 
+        Socket OpenSocket()
+        {
+            var s = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+            try
+            {
+                if (cfg.Mcast.Length > 0)
+                    s.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+                s.Bind(new IPEndPoint(IPAddress.Parse(cfg.Ip), cfg.Port));
+                if (cfg.Mcast.Length > 0)
+                    s.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.AddMembership,
+                                      new MulticastOption(IPAddress.Parse(cfg.Mcast), IPAddress.Parse(cfg.Ip)));
+                s.ReceiveTimeout = 500;
+                if (fwd != null)
+                    IgnoreConnReset(s);
+                return s;
+            }
+            catch
+            {
+                s.Close();
+                throw;
+            }
+        }
+
+        // Multicast: se il programma viene chiuso e riaperto mentre il listener resta attivo, su Windows
+        // il socket può smettere di ricevere il gruppo (succede con MSHV). Per questo il socket viene
+        // rinnovato: se ne apre uno nuovo, legato alla stessa porta (ReuseAddress) e iscritto al gruppo,
+        // e il vecchio resta aperto ancora McastOverlapS secondi. In quel periodo arrivano due copie di
+        // ogni pacchetto e la seconda viene scartata, quindi il rinnovo non perde niente.
+        // Quando: ogni McastRefreshS secondi (copre anche DXLog/QARTest, che non mandano heartbeat), e ogni
+        // McastRetryS secondi dopo il Close del programma o, per i programmi con heartbeat (WSJT-X, JTDX,
+        // MSHV), dopo McastSilenceS secondi senza pacchetti, finché la ricezione non riprende. Alla ripresa
+        // i QSO del periodo di silenzio vengono cercati nel log del programma.
+        volatile Socket sock;      // socket attuale (anche per le risposte dell'inoltro)
+        Socket oldSock;            // socket precedente, chiuso a oldCloseAt
+        double oldCloseAt;
+        bool refreshFailing;
+
+        sealed class Recent
+        {
+            public Socket From;
+            public string Key;
+            public double At;
+        }
+        readonly List<Recent> recent = new List<Recent>();  // pacchetti ricevuti durante la sovrapposizione
+
+        void RefreshSocket()
+        {
+            Socket s;
+            try
+            {
+                s = OpenSocket();
+            }
+            catch (Exception e)
+            {
+                if (!refreshFailing)  // il socket attuale resta in uso: si riprova al rinnovo successivo
+                    Log("warn", "rinnovo del socket multicast non riuscito: " + e.Message);
+                refreshFailing = true;
+                return;
+            }
+            if (refreshFailing)
+                Log("info", "rinnovo del socket multicast di nuovo riuscito");
+            refreshFailing = false;
+            CloseOld();
+            oldSock = sock;
+            oldCloseAt = Util.Now() + App.McastOverlapS;
+            sock = s;
+        }
+
+        void CloseOld()
+        {
+            if (oldSock == null)
+                return;
+            try
+            {
+                oldSock.Close();
+            }
+            catch (Exception)
+            {
+            }
+            oldSock = null;
+            // recent non si svuota: il socket nuovo può avere ancora in coda copie già lette dal vecchio
+        }
+
+        // Durante la sovrapposizione lo stesso pacchetto multicast arriva su entrambi i socket: la copia
+        // arrivata sull'altro socket si scarta (anche dall'inoltro, che non deve mandarlo due volte)
+        bool IsOverlapCopy(Socket from, byte[] data, IPEndPoint addr)
+        {
+            if (oldSock == null && recent.Count == 0)
+                return false;
+            double now = Util.Now();
+            recent.RemoveAll(r => now - r.At > App.McastOverlapS + 1);
+            string key = addr + "|" + Convert.ToBase64String(data);
+            int i = recent.FindIndex(r => r.Key == key && r.From != from);
+            if (i >= 0)
+            {
+                recent.RemoveAt(i);
+                return true;
+            }
+            if (oldSock == null)
+                return false;  // sovrapposizione finita: si controllano solo le copie ancora in coda
+            var rc = new Recent();
+            rc.From = from;
+            rc.Key = key;
+            rc.At = now;
+            recent.Add(rc);
+            return false;
+        }
+
+        // Stato del ciclo di ricezione
+        double aliveAt, lastPacket, lastRefresh;
+        bool silent;     // multicast: in attesa che i pacchetti tornino
+        bool beats;      // il programma manda l'heartbeat: il silenzio vuol dire che qualcosa non va
+
         void Run()
         {
             string ip = cfg.Ip, mcast = cfg.Mcast;
             int port = cfg.Port;
-            Socket sock;
             try
             {
-                sock = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
-                if (mcast.Length > 0)
-                    sock.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
-                sock.Bind(new IPEndPoint(IPAddress.Parse(ip), port));
-                if (mcast.Length > 0)
-                    sock.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.AddMembership,
-                                         new MulticastOption(IPAddress.Parse(mcast), IPAddress.Parse(ip)));
-                sock.ReceiveTimeout = 500;
+                sock = OpenSocket();
             }
             catch (Exception e)
             {
@@ -116,84 +226,89 @@ namespace ClubLogListener
             Status("In ascolto su " + where + " - nessun pacchetto", "ok");
             Log("info", "in ascolto su " + where);
             if (cfg.ForwardHost.Length > 0)
-                StartForward(sock);
+                StartForward();
             onAlive(cfg.Name);
-            double aliveAt = Util.Now();
+            aliveAt = lastPacket = lastRefresh = Util.Now();  // lastPacket all'inizio: avvio dell'ascolto
+            beats = LogProgrammi.Programs.Contains(cfg.Name);
 
             var buf = new byte[65535];
             while (!stopping)
             {
                 ReleaseHeld(false);
-                if (Util.Now() - aliveAt >= App.AliveEveryS)
+                double now = Util.Now();
+                // Durante il silenzio multicast non si aggiorna l'ultimo momento in ascolto: se il listener
+                // viene chiuso prima della ripresa, al prossimo avvio il recupero dai log copre anche il silenzio
+                if (now - aliveAt >= App.AliveEveryS)
                 {
-                    onAlive(cfg.Name);
-                    aliveAt = Util.Now();
+                    if (!silent)
+                        onAlive(cfg.Name);
+                    aliveAt = now;
                 }
-                EndPoint remote = new IPEndPoint(IPAddress.Any, 0);
-                int n;
+                if (mcast.Length > 0)
+                {
+                    if (!silent && beats && now - lastPacket >= App.McastSilenceS)
+                    {
+                        silent = true;
+                        Log("info", string.Format("nessun pacchetto da {0} s: rinnovo il socket multicast ogni {1} s " +
+                                                  "finché la ricezione non riprende", App.McastSilenceS, App.McastRetryS));
+                        lastRefresh = 0;  // rinnovo subito
+                    }
+                    if (oldSock != null && now >= oldCloseAt)
+                        CloseOld();
+                    if (now - lastRefresh >= (silent ? App.McastRetryS : App.McastRefreshS))
+                    {
+                        RefreshSocket();
+                        lastRefresh = now;
+                    }
+                }
+
+                var ready = new List<Socket> { sock };
+                if (oldSock != null)
+                    ready.Add(oldSock);
                 try
                 {
-                    n = sock.ReceiveFrom(buf, ref remote);
-                }
-                catch (SocketException e)
-                {
-                    if (stopping)
-                        break;
-                    if (e.SocketErrorCode != SocketError.TimedOut)
-                        Thread.Sleep(50);
-                    continue;
+                    Socket.Select(ready, null, null, 500000);  // al massimo mezzo secondo
                 }
                 catch (ObjectDisposedException)
                 {
                     break;
                 }
-                var data = new byte[n];
-                Array.Copy(buf, data, n);
-                var addr = (IPEndPoint)remote;
-                if (fwd != null)
-                    Forward(data, addr);
-                string sender = addr.Address.ToString();
-                string stamp = DateTime.Now.ToString("HH:mm:ss");
-                Packet p;
-                try
+                catch (SocketException)
                 {
-                    p = Protocols.Parse(data);
-                }
-                catch (Exception e)
-                {
-                    Status(stamp + "  pacchetto non riconosciuto da " + sender, "warn");
-                    Log("warn", string.Format("pacchetto non riconosciuto da {0}:{1} ({2} byte): {3}", sender, addr.Port, n, e.Message));
+                    if (stopping)
+                        break;
+                    Thread.Sleep(50);
                     continue;
                 }
-                string label = p.Proto + " " + p.Msg + (p.Info.Length > 0 ? " (" + p.Info + ")" : "");
-                Status(stamp + "  ultimo: " + label + " da " + sender, "ok");
-                if (p.Proto == "N1MM-XML" && p.Msg == "contactdelete")
-                    Log("warn", "cancellazione QSO ricevuta: va eliminato a mano su Club Log");
-                string proto = p.Proto + " " + p.Msg;
-                foreach (var rec in p.Records)
+                foreach (var s in ready)
                 {
-                    string key = sender + "|" + p.Info + "|" + Util.Get(rec, "call").ToUpperInvariant();
-                    if (p.Proto == "WSJT-X" && p.Msg == "QSO Logged")
+                    EndPoint remote = new IPEndPoint(IPAddress.Any, 0);
+                    int n;
+                    try
                     {
-                        // WSJT-X/JTDX mandano subito dopo lo stesso QSO in ADIF, che ha l'orario UTC
-                        // esplicito: se arriva si usa quello (JTDX può dare un orario sbagliato qui)
-                        var h = new Held();
-                        h.Due = Util.Now() + App.HoldQsoLoggedS;
-                        h.Key = key;
-                        h.Rec = rec;
-                        h.Proto = proto;
-                        h.Ip = sender;
-                        held.Add(h);
+                        n = s.ReceiveFrom(buf, ref remote);
+                    }
+                    catch (SocketException)
+                    {
                         continue;
                     }
-                    if (p.Proto == "WSJT-X" && p.Msg == "Logged ADIF")
-                        held.RemoveAll(h => h.Key == key);
-                    onQso(rec, cfg.Name, proto, sender);
+                    catch (ObjectDisposedException)
+                    {
+                        continue;
+                    }
+                    var data = new byte[n];
+                    Array.Copy(buf, data, n);
+                    var addr = (IPEndPoint)remote;
+                    if (IsOverlapCopy(s, data, addr))
+                        continue;
+                    Process(data, addr);
                 }
             }
 
             ReleaseHeld(true);
-            onAlive(cfg.Name);
+            if (!silent)
+                onAlive(cfg.Name);
+            CloseOld();
             try
             {
                 if (fwd != null)
@@ -204,6 +319,72 @@ namespace ClubLogListener
             {
             }
             Status("Fermo", "info");
+        }
+
+        void Process(byte[] data, IPEndPoint addr)
+        {
+            if (silent)
+            {
+                Log("info", "pacchetti di nuovo in arrivo" + (LogProgrammi.Programs.Contains(cfg.Name)
+                    ? ": cerco nel log del programma i QSO del periodo di silenzio" : ""));
+                onResume(cfg.Name, lastPacket);
+                onAlive(cfg.Name);
+                aliveAt = Util.Now();
+                lastRefresh = Util.Now();  // il socket attuale funziona: prossimo rinnovo tra McastRefreshS
+            }
+            silent = false;
+            lastPacket = Util.Now();
+            if (fwd != null)
+                Forward(data, addr);
+            string sender = addr.Address.ToString();
+            string stamp = DateTime.Now.ToString("HH:mm:ss");
+            Packet p;
+            try
+            {
+                p = Protocols.Parse(data);
+            }
+            catch (Exception e)
+            {
+                Status(stamp + "  pacchetto non riconosciuto da " + sender, "warn");
+                Log("warn", string.Format("pacchetto non riconosciuto da {0}:{1} ({2} byte): {3}", sender, addr.Port, data.Length, e.Message));
+                return;
+            }
+            string label = p.Proto + " " + p.Msg + (p.Info.Length > 0 ? " (" + p.Info + ")" : "");
+            Status(stamp + "  ultimo: " + label + " da " + sender, "ok");
+            if (p.Proto == "WSJT-X")
+                beats = true;
+            if (p.Proto == "N1MM-XML" && p.Msg == "contactdelete")
+                Log("warn", "cancellazione QSO ricevuta: va eliminato a mano su Club Log");
+            if (cfg.Mcast.Length > 0 && p.Proto == "WSJT-X" && p.Msg == "Close")
+            {
+                // Il programma si chiude: se viene riaperto subito il socket potrebbe non ricevere più,
+                // quindi lo si rinnova ogni McastRetryS secondi finché il programma non torna a trasmettere
+                Log("info", string.Format("il programma si è chiuso: rinnovo il socket multicast ogni {0} s " +
+                                          "finché non torna a trasmettere", App.McastRetryS));
+                silent = true;
+                lastRefresh = 0;
+            }
+            string proto = p.Proto + " " + p.Msg;
+            foreach (var rec in p.Records)
+            {
+                string key = sender + "|" + p.Info + "|" + Util.Get(rec, "call").ToUpperInvariant();
+                if (p.Proto == "WSJT-X" && p.Msg == "QSO Logged")
+                {
+                    // WSJT-X/JTDX mandano subito dopo lo stesso QSO in ADIF, che ha l'orario UTC
+                    // esplicito: se arriva si usa quello (JTDX può dare un orario sbagliato qui)
+                    var h = new Held();
+                    h.Due = Util.Now() + App.HoldQsoLoggedS;
+                    h.Key = key;
+                    h.Rec = rec;
+                    h.Proto = proto;
+                    h.Ip = sender;
+                    held.Add(h);
+                    continue;
+                }
+                if (p.Proto == "WSJT-X" && p.Msg == "Logged ADIF")
+                    held.RemoveAll(h => h.Key == key);
+                onQso(rec, cfg.Name, proto, sender);
+            }
         }
 
         // Su Windows un "porta non raggiungibile" (programma di destinazione chiuso) farebbe fallire la
@@ -220,7 +401,7 @@ namespace ClubLogListener
             }
         }
 
-        void StartForward(Socket sock)
+        void StartForward()
         {
             string target = cfg.ForwardHost + ":" + cfg.ForwardPort;
             try
@@ -244,7 +425,7 @@ namespace ClubLogListener
                 return;
             }
             Log("info", "inoltro di tutti i pacchetti a " + target);
-            var t = new Thread(() => RelayReplies(sock));
+            var t = new Thread(RelayReplies);
             t.IsBackground = true;
             t.Name = "Inoltro " + cfg.Name;
             t.Start();
@@ -270,7 +451,7 @@ namespace ClubLogListener
 
         // Le risposte del secondo programma (es. comandi Reply/Highlight per WSJT-X) tornano al
         // programma che ha mandato l'ultimo pacchetto, dalla porta su cui questo lo aveva inviato
-        void RelayReplies(Socket sock)
+        void RelayReplies()
         {
             var buf = new byte[65535];
             while (!stopping)
@@ -294,11 +475,7 @@ namespace ClubLogListener
                     continue;
                 try
                 {
-                    sock.SendTo(buf, n, SocketFlags.None, dest);
-                }
-                catch (ObjectDisposedException)
-                {
-                    break;
+                    sock.SendTo(buf, n, SocketFlags.None, dest);  // sock può essere stato riaperto
                 }
                 catch (Exception)
                 {

@@ -176,6 +176,13 @@ Note:
 - Se un altro programma usa già la stessa porta (es. il Club Log Gateway ufficiale sulla 12060, o
   JTAlert/GridTracker sulla 2237), la riga della porta mostra l'errore "porta occupata": cambia porta,
   usa un indirizzo multicast oppure sposta l'altro programma su una porta libera e usa l'inoltro.
+- Con il multicast, se il programma viene chiuso e riaperto mentre il listener è attivo, Windows può
+  smettere di consegnare i pacchetti del gruppo (succede con MSHV). Per questo il listener rinnova da
+  solo il socket ogni 60 secondi: apre un socket nuovo iscritto al gruppo prima di chiudere il vecchio,
+  così non si perde nessun pacchetto (le copie doppie vengono scartate). Con WSJT-X, JTDX e MSHV, che
+  mandano l'heartbeat, quando il programma si chiude o dopo 30 secondi senza pacchetti il rinnovo passa
+  a ogni 5 secondi finché la ricezione non riprende; alla ripresa il listener cerca nel log del
+  programma (se è su questo PC) i QSO registrati nel frattempo e li invia, scartando quelli già ricevuti.
 - Le cancellazioni di QSO inviate da DXLog/QARTest vengono segnalate nel log ma vanno fatte a mano su
   Club Log.
 

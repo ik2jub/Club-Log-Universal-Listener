@@ -159,16 +159,33 @@ namespace ClubLogListener
             }
             foreach (var kv in active)
             {
-                var lst = new Listener(kv.Key, kv.Value, HandleQso, emit, Alive);
+                var lst = new Listener(kv.Key, kv.Value, HandleQso, emit, Alive, Resumed);
                 lst.Start();
                 listeners.Add(lst);
             }
             if (gaps.Count > 0)
             {
-                var t = new Thread(() => ScanLogs(gaps, now, callsBefore));
+                var t = new Thread(() => ScanLogs(gaps, now, callsBefore, "a listener spento"));
                 t.IsBackground = true;
                 t.Start();
             }
+        }
+
+        // Multicast: la ricezione è ripresa dopo un silenzio (programma chiuso e riaperto). I QSO
+        // registrati prima che il socket riaperto tornasse a ricevere si recuperano dal log del programma;
+        // quelli già arrivati via UDP vengono scartati come doppioni
+        void Resumed(string program, double since)
+        {
+            if (!LogProgrammi.Programs.Contains(program))
+                return;
+            Dictionary<string, string> callsBefore;
+            lock (stateSync)
+                callsBefore = new Dictionary<string, string>(mshvCalls);
+            var gaps = new List<KeyValuePair<string, double?>> { new KeyValuePair<string, double?>(program, since) };
+            double now = Util.Now();
+            var t = new Thread(() => ScanLogs(gaps, now, callsBefore, "a ricezione interrotta"));
+            t.IsBackground = true;
+            t.Start();
         }
 
         void Alive(string program)
@@ -203,8 +220,9 @@ namespace ClubLogListener
             return new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddSeconds(t).ToString("yyyy-MM-dd HH:mm", Adif.Inv);
         }
 
-        // Mette in coda i QSO registrati nei log di WSJT-X/JTDX/MSHV mentre il listener non ascoltava
-        void ScanLogs(List<KeyValuePair<string, double?>> gaps, double until, Dictionary<string, string> callsBefore)
+        // Mette in coda i QSO registrati nei log di WSJT-X/JTDX/MSHV mentre il listener non ascoltava.
+        // why: "a listener spento" o "a ricezione interrotta", per i messaggi
+        void ScanLogs(List<KeyValuePair<string, double?>> gaps, double until, Dictionary<string, string> callsBefore, string why)
         {
             HashSet<string> known = null;
             foreach (var gap in gaps)
@@ -222,7 +240,7 @@ namespace ClubLogListener
                 if (files.Count == 0)
                 {
                     emit(UiEvent.Log("info", string.Format("[{0}] log del programma non trovato su questo PC: nessun " +
-                                                           "recupero dei QSO registrati a listener spento", program)));
+                                                           "recupero dei QSO registrati " + why, program)));
                     continue;
                 }
                 if (known == null)
@@ -261,7 +279,7 @@ namespace ClubLogListener
                     if (found > 0 && before.Length > 0 && nowCall.Length > 0 && before != nowCall)
                     {
                         Interlocked.Increment(ref Stats.Errors);
-                        emit(UiEvent.Log("err", string.Format("[{0}] nominativo cambiato in MSHV mentre il listener era spento " +
+                        emit(UiEvent.Log("err", string.Format("[{0}] nominativo cambiato in MSHV " + why + " " +
                             "({1} -> {2}): {3} QSO del periodo {4} NON recuperati, perché non si sa con quale nominativo " +
                             "sono stati fatti. Controllali in MSHV, esportali in ADIF e caricali con \"Importa log ADIF...\":",
                             program, before, nowCall, found, period)));
@@ -270,12 +288,12 @@ namespace ClubLogListener
                         continue;
                     }
                     foreach (var p in pending)
-                        HandleQso(p.Key, program, "log a listener spento", file.Key);
+                        HandleQso(p.Key, program, "log " + why, file.Key);
                     if (found > 0)
-                        emit(UiEvent.Log("warn", string.Format("[{0}] {1} QSO registrati a listener spento ({2}) recuperati dal log {3}",
+                        emit(UiEvent.Log("warn", string.Format("[{0}] {1} QSO registrati " + why + " ({2}) recuperati dal log {3}",
                                                                program, found, period, file.Key)));
                     else
-                        emit(UiEvent.Log("info", string.Format("[{0}] nessun QSO registrato a listener spento ({1}) nel log {2}",
+                        emit(UiEvent.Log("info", string.Format("[{0}] nessun QSO registrato " + why + " ({1}) nel log {2}",
                                                                program, period, file.Key)));
                 }
             }
