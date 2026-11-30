@@ -184,8 +184,9 @@ Note:
   rinnova il socket 2, 5, 10, 20 e 30 secondi dopo l'avvio del programma, fermandosi al primo pacchetto
   ricevuto; poi, con WSJT-X, JTDX e MSHV, solo se mancano gli heartbeat per 30 secondi (ogni 5 secondi
   finché la ricezione non riprende), con DXLog e QARTest, che non mandano heartbeat, ogni 60 secondi.
-  A programma chiuso non fa niente. Se i pacchetti arrivano da un altro PC si basa solo su heartbeat e
-  messaggio di chiusura. Alla ripresa dopo un'interruzione cerca nel log del programma (WSJT-X, JTDX,
+  A programma chiuso non fa niente; dopo il messaggio di chiusura il processo, che in MSHV può restare
+  in vita decine di secondi, non conta più come in esecuzione. Se i pacchetti arrivano da un altro PC
+  si basa solo su heartbeat e messaggio di chiusura. Alla ripresa dopo un'interruzione cerca nel log del programma (WSJT-X, JTDX,
   MSHV su questo PC) i QSO registrati nel frattempo e li invia, scartando quelli già ricevuti.
 - Le cancellazioni di QSO inviate da DXLog/QARTest vengono segnalate nel log ma vanno fatte a mano su
   Club Log.
@@ -235,6 +236,7 @@ successivo. A ogni nuova chiamata fai doppio clic su di essa in MSHV.
 | `copie_log_programmi\` | Copia di `wsjtx_log.adi` di WSJT-X/JTDX prima dell'ultima aggiunta di un QSO |
 | `da_importare_in_MSHV\` | QSO inseriti a mano da aggiungere al log di MSHV con Add ADIF To Log |
 | `caricamenti_in_attesa\` / `caricamenti_inviati\` | Log ADIF importati, prima e dopo l'invio |
+| `messaggi\` | Copia dei messaggi della finestra, un file al giorno (`AAAA-MM-GG.txt`), tenuti 30 giorni |
 
 ## Limiti noti
 

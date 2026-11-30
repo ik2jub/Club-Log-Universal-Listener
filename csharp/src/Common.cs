@@ -16,15 +16,15 @@ using System.Web.Script.Serialization;
 [assembly: AssemblyTitle("Club Log Universal Listener")]
 [assembly: AssemblyProduct("Club Log Universal Listener")]
 [assembly: AssemblyCopyright("Copyright (c) 2026 IK2JUB - MIT")]
-[assembly: AssemblyVersion("1.2.2.0")]
-[assembly: AssemblyFileVersion("1.2.2.0")]
+[assembly: AssemblyVersion("1.2.3.0")]
+[assembly: AssemblyFileVersion("1.2.3.0")]
 
 namespace ClubLogListener
 {
     static class App
     {
         public const string Name = "Club Log Universal Listener";
-        public const string Version = "1.2.2";
+        public const string Version = "1.2.3";
         public static string RealtimeUrl = "https://clublog.org/realtime.php";
         public static string PutlogsUrl = "https://clublog.org/putlogs.php";
         public static string DeleteUrl = "https://clublog.org/delete.php";
@@ -77,7 +77,12 @@ namespace ClubLogListener
             // Ultimo momento in cui ogni programma era in ascolto: al riavvio si cercano nel suo log i
             // QSO registrati nel frattempo
             StateFile = Path.Combine(BaseDir, "clublog_listener_stato.json");
+            // Messaggi della finestra, un file al giorno (AAAA-MM-GG.txt), tenuti LogKeepDays giorni
+            LogDir = Path.Combine(BaseDir, "messaggi");
         }
+
+        public static string LogDir;
+        public const int LogKeepDays = 30;
 
         // Programmi e porte di default. JTDX e MSHV usano di default la 2237 come
         // WSJT-X: qui si propongono porte diverse per farli convivere.
@@ -143,6 +148,51 @@ namespace ClubLogListener
             {
                 byte[] data = new UTF8Encoding(false).GetBytes((fs.Length == 0 ? header : "") + text);
                 fs.Write(data, 0, data.Length);
+            }
+        }
+    }
+
+    // Copia su file dei messaggi della finestra: serve a capire cosa è successo anche a distanza di ore
+    // o su un altro PC. Se il file non si può scrivere i messaggi restano solo nella finestra.
+    static class MessageFile
+    {
+        static bool failed;
+
+        public static void Write(DateTime at, string level, string text)
+        {
+            if (failed)
+                return;
+            try
+            {
+                Directory.CreateDirectory(App.LogDir);
+                string path = Path.Combine(App.LogDir, at.ToString("yyyy-MM-dd") + ".txt");
+                Util.AppendText(path, "", at.ToString("HH:mm:ss") + "  " + level.PadRight(5) + " " + text.Replace("\n", "\r\n") + "\r\n");
+            }
+            catch (Exception)
+            {
+                failed = true;
+            }
+        }
+
+        // Cancella i file più vecchi di LogKeepDays giorni
+        public static void Cleanup()
+        {
+            try
+            {
+                if (!Directory.Exists(App.LogDir))
+                    return;
+                DateTime limit = DateTime.Today.AddDays(-App.LogKeepDays);
+                foreach (string f in Directory.GetFiles(App.LogDir, "????-??-??.txt"))
+                {
+                    DateTime day;
+                    if (DateTime.TryParseExact(Path.GetFileNameWithoutExtension(f), "yyyy-MM-dd",
+                                               System.Globalization.CultureInfo.InvariantCulture,
+                                               System.Globalization.DateTimeStyles.None, out day) && day < limit)
+                        File.Delete(f);
+                }
+            }
+            catch (Exception)
+            {
             }
         }
     }

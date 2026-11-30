@@ -215,7 +215,11 @@ namespace ClubLogListener
         bool retrying;   // rinnovo ogni McastRetryS finché non arriva un pacchetto
         bool beats;      // il programma manda l'heartbeat: il silenzio vuol dire che qualcosa non va
         Func<string, bool> procMatch;      // riconosce i processi del programma; null = non riconosciuto
-        HashSet<int> pids = new HashSet<int>();
+        HashSet<int> pids = new HashSet<int>();     // processi del programma in esecuzione, esclusi quelli in chiusura
+        HashSet<int> allPids = new HashSet<int>();  // tutti i processi del programma all'ultimo controllo
+        // Processi che hanno mandato il Close, con il momento del Close: MSHV può restare in vita parecchi
+        // secondi dopo, e intanto non va considerato in esecuzione
+        readonly Dictionary<int, double> closing = new Dictionary<int, double>();
         bool remote;                        // pacchetti da un altro PC: i processi di questo PC non contano
         readonly List<double> startTries = new List<double>();  // rinnovi previsti dopo l'avvio del programma
 
@@ -224,12 +228,33 @@ namespace ClubLogListener
         void CheckProcesses(double now)
         {
             var current = Processi.Pids(procMatch);
-            bool started = current.Any(id => !pids.Contains(id));
-            bool closed = pids.Count > 0 && current.Count == 0;
-            pids = current;
+            var started = current.Where(id => !allPids.Contains(id)).OrderBy(id => id).ToList();
+            var ended = allPids.Where(id => !current.Contains(id)).OrderBy(id => id).ToList();
+            allPids = current;
+            var effective = new HashSet<int>(current.Where(id => !closing.ContainsKey(id)));
+            bool closed = pids.Count > 0 && effective.Count == 0;
+            pids = effective;
             if (!Local)
+            {
+                foreach (int id in ended)
+                    closing.Remove(id);
                 return;
-            if (started)
+            }
+            foreach (int id in ended)
+            {
+                double at;
+                if (closing.TryGetValue(id, out at))
+                {
+                    closing.Remove(id);
+                    Log("info", string.Format("processo {0} di {1} terminato {2:F0} s dopo il messaggio di chiusura", id, cfg.Name, now - at));
+                }
+                else if (effective.Count > 0)
+                    Log("info", string.Format("processo {0} di {1} terminato; ancora in esecuzione: {2}", id, cfg.Name,
+                                              string.Join(", ", effective.OrderBy(x => x))));
+                else if (!closed)
+                    Log("info", string.Format("processo {0} di {1} terminato", id, cfg.Name));
+            }
+            if (started.Count > 0)
             {
                 // Nuovo processo: è il momento in cui il socket può smettere di ricevere
                 startTries.Clear();
@@ -237,13 +262,13 @@ namespace ClubLogListener
                     startTries.Add(now + s);
                 retrying = false;
                 silent = true;
-                Log("info", string.Format("{0} avviato: rinnovo il socket multicast nei prossimi {1} s finché non arrivano pacchetti",
-                                          cfg.Name, App.McastStartTries[App.McastStartTries.Length - 1]));
+                Log("info", string.Format("{0} avviato (processo {1}): rinnovo il socket multicast nei prossimi {2} s finché " +
+                    "non arrivano pacchetti", cfg.Name, string.Join(", ", started), App.McastStartTries[App.McastStartTries.Length - 1]));
             }
             else if (closed)
             {
-                if (!silent || retrying || startTries.Count > 0)  // dopo il Close il messaggio è già stato scritto
-                    Log("info", cfg.Name + " chiuso: il socket multicast verrà rinnovato al suo riavvio");
+                Log("info", string.Format("{0} chiuso (processo {1}, senza messaggio di chiusura): il socket multicast verrà " +
+                                          "rinnovato al suo riavvio", cfg.Name, string.Join(", ", ended)));
                 startTries.Clear();
                 retrying = false;
                 silent = true;
@@ -315,7 +340,10 @@ namespace ClubLogListener
             {
                 procMatch = Processi.Matcher(cfg.Name);
                 if (procMatch != null)
+                {
                     pids = Processi.Pids(procMatch);  // già in esecuzione: il socket è appena stato aperto
+                    allPids = new HashSet<int>(pids);
+                }
                 procAt = Util.Now();
             }
 
@@ -443,7 +471,17 @@ namespace ClubLogListener
                 // finché il programma non torna a trasmettere
                 silent = true;
                 if (Local)
-                    Log("info", "il programma si è chiuso: il socket multicast verrà rinnovato al suo riavvio");
+                {
+                    // Il processo può restare in vita ancora a lungo: da ora non conta più come in esecuzione
+                    double now = Util.Now();
+                    foreach (int id in pids)
+                        closing[id] = now;
+                    Log("info", string.Format("il programma si è chiuso{0}: il socket multicast verrà rinnovato al suo riavvio",
+                        pids.Count > 0 ? " (processo " + string.Join(", ", pids.OrderBy(x => x)) + ")" : ""));
+                    pids = new HashSet<int>();
+                    startTries.Clear();
+                    retrying = false;
+                }
                 else
                 {
                     Log("info", string.Format("il programma si è chiuso: rinnovo il socket multicast ogni {0} s " +

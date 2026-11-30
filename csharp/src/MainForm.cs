@@ -195,7 +195,9 @@ namespace ClubLogListener
             };
             tray.Visible = true;
 
-            AddLog("info", string.Format("{0} {1} - cartella dati: {2}", App.Name, App.Version, App.BaseDir));
+            MessageFile.Cleanup();
+            AddLog("info", string.Format("{0} {1} - cartella dati: {2} (messaggi salvati anche in {3})",
+                                         App.Name, App.Version, App.BaseDir, Path.GetFileName(App.LogDir)));
             int pending = engine.Uploader.Pending();
             if (pending > 0)
                 AddLog("warn", pending + " QSO in coda dalla sessione precedente: verranno inviati all'avvio.");
@@ -577,7 +579,9 @@ namespace ClubLogListener
             txt.SelectionLength = 0;
             txt.SelectionColor = c;
             txt.SelectionFont = level == "err" ? logFontBold : logFont;
-            txt.AppendText(DateTime.Now.ToString("HH:mm:ss  ") + text + "\n");
+            DateTime now = DateTime.Now;
+            txt.AppendText(now.ToString("HH:mm:ss  ") + text + "\n");
+            MessageFile.Write(now, level, text);
             int lines = txt.GetLineFromCharIndex(txt.TextLength);
             if (lines > 3100)
             {
