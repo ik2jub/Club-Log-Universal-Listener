@@ -173,15 +173,59 @@ namespace ClubLogListener
         {
             if (oldSock == null)
                 return;
+            if (oldSock != probe)  // la sonda resta aperta fino alla diagnosi
+                CloseQuietly(oldSock);
+            oldSock = null;
+            // recent non si svuota: il socket nuovo può avere ancora in coda copie già lette dal vecchio
+        }
+
+        static void CloseQuietly(Socket s)
+        {
             try
             {
-                oldSock.Close();
+                s.Close();
             }
             catch (Exception)
             {
             }
-            oldSock = null;
-            // recent non si svuota: il socket nuovo può avere ancora in coda copie già lette dal vecchio
+        }
+
+        // Diagnosi: il socket in uso quando parte un nuovo processo del programma (la "sonda") resta aperto
+        // finché non arriva il primo pacchetto. Un secondo dopo si scrive se quel pacchetto è arrivato
+        // anche sulla sonda (il socket non si era bloccato) o solo sul socket rinnovato (blocco confermato).
+        // I pacchetti della sonda vengono solo contati, non elaborati.
+        Socket probe;
+        int probeCount;        // pacchetti ricevuti dalla sonda dall'avvio del programma
+        double probeDecideAt;  // 0 = primo pacchetto non ancora arrivato
+
+        void StartProbe()
+        {
+            EndProbe();
+            probe = sock;
+            probeCount = 0;
+            probeDecideAt = 0;
+        }
+
+        void EndProbe()
+        {
+            if (probe != null && probe != sock && probe != oldSock)
+                CloseQuietly(probe);
+            probe = null;
+        }
+
+        void ReportProbe()
+        {
+            string prog = cfg.Name;
+            if (probe == sock)
+                Log("info", string.Format("diagnosi: il primo pacchetto dopo l'avvio di {0} è arrivato prima di qualunque " +
+                                          "rinnovo, sul socket aperto prima dell'avvio: nessun blocco", prog));
+            else if (probeCount > 0)
+                Log("info", string.Format("diagnosi: il primo pacchetto dopo l'avvio di {0} è arrivato anche sul socket aperto " +
+                                          "prima dell'avvio: nessun blocco, questa volta il rinnovo non era necessario", prog));
+            else
+                Log("warn", string.Format("diagnosi: il primo pacchetto dopo l'avvio di {0} è arrivato solo sul socket rinnovato: " +
+                                          "quello aperto prima dell'avvio non riceveva più (blocco confermato, risolto dal rinnovo)", prog));
+            EndProbe();
         }
 
         // Durante la sovrapposizione lo stesso pacchetto multicast arriva su entrambi i socket: la copia
@@ -262,6 +306,7 @@ namespace ClubLogListener
                     startTries.Add(now + s);
                 retrying = false;
                 silent = true;
+                StartProbe();
                 Log("info", string.Format("{0} avviato (processo {1}): rinnovo il socket multicast nei prossimi {2} s finché " +
                     "non arrivano pacchetti", cfg.Name, string.Join(", ", started), App.McastStartTries[App.McastStartTries.Length - 1]));
             }
@@ -269,6 +314,7 @@ namespace ClubLogListener
             {
                 Log("info", string.Format("{0} chiuso (processo {1}, senza messaggio di chiusura): il socket multicast verrà " +
                                           "rinnovato al suo riavvio", cfg.Name, string.Join(", ", ended)));
+                EndProbe();
                 startTries.Clear();
                 retrying = false;
                 silent = true;
@@ -279,6 +325,8 @@ namespace ClubLogListener
         {
             if (oldSock != null && now >= oldCloseAt)
                 CloseOld();
+            if (probe != null && probeDecideAt > 0 && now >= probeDecideAt)
+                ReportProbe();
             if (procMatch != null && now - procAt >= 2)
             {
                 procAt = now;
@@ -343,6 +391,9 @@ namespace ClubLogListener
                 {
                     pids = Processi.Pids(procMatch);  // già in esecuzione: il socket è appena stato aperto
                     allPids = new HashSet<int>(pids);
+                    if (pids.Count > 0)
+                        Log("info", string.Format("{0} già in esecuzione (processo {1})", cfg.Name,
+                                                  string.Join(", ", pids.OrderBy(x => x))));
                 }
                 procAt = Util.Now();
             }
@@ -366,6 +417,8 @@ namespace ClubLogListener
                 var ready = new List<Socket> { sock };
                 if (oldSock != null)
                     ready.Add(oldSock);
+                if (probe != null && probe != sock && probe != oldSock)
+                    ready.Add(probe);
                 try
                 {
                     Socket.Select(ready, null, null, 500000);  // al massimo mezzo secondo
@@ -397,6 +450,12 @@ namespace ClubLogListener
                     {
                         continue;
                     }
+                    if (s == probe)
+                    {
+                        probeCount++;
+                        if (s != sock && s != oldSock)
+                            continue;  // la sonda serve solo alla diagnosi
+                    }
                     var data = new byte[n];
                     Array.Copy(buf, data, n);
                     var addr = (IPEndPoint)remote;
@@ -410,6 +469,7 @@ namespace ClubLogListener
             if (!silent)
                 onAlive(cfg.Name);
             CloseOld();
+            EndProbe();
             try
             {
                 if (fwd != null)
@@ -433,6 +493,8 @@ namespace ClubLogListener
                 aliveAt = Util.Now();
                 lastRefresh = Util.Now();  // il socket attuale funziona: prossimo rinnovo tra McastRefreshS
             }
+            if (probe != null && probeDecideAt == 0)
+                probeDecideAt = Util.Now() + 1;  // si aspetta un secondo l'eventuale copia sulla sonda
             silent = false;
             retrying = false;
             startTries.Clear();  // il socket riceve: i rinnovi dopo l'avvio non servono più
@@ -479,6 +541,7 @@ namespace ClubLogListener
                     Log("info", string.Format("il programma si è chiuso{0}: il socket multicast verrà rinnovato al suo riavvio",
                         pids.Count > 0 ? " (processo " + string.Join(", ", pids.OrderBy(x => x)) + ")" : ""));
                     pids = new HashSet<int>();
+                    EndProbe();
                     startTries.Clear();
                     retrying = false;
                 }
